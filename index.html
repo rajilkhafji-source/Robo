@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>റോബോ</title>
+<style>
+  body{font-family:sans-serif;max-width:420px;margin:auto;padding:16px;text-align:center}
+  video{width:100%;border-radius:12px;background:#000}
+  button{font-size:18px;padding:12px;margin:6px;width:100%}
+  #log{font-size:18px;margin-top:12px}
+</style>
+</head>
+<body>
+<h2>🤖 റോബോ</h2>
+<video id="v" autoplay muted playsinline></video>
+<button id="reg" disabled>1. രജിസ്റ്റർ ചെയ്യുക</button>
+<button id="talk" disabled>2. റോബോയോട് സംസാരിക്കുക</button>
+<div id="log">ലോഡ് ചെയ്യുന്നു... (ആദ്യ തവണ കുറച്ച് സമയമെടുക്കും)</div>
+
+<script type="module">
+import * as faceapi from 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.esm.js';
+import {AutoProcessor, AutoModel} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+const $ = id => document.getElementById(id);
+const log = t => $('log').textContent = t;
+const FACE_LIMIT = 0.5;   // കുറച്ചാൽ കൂടുതൽ കർശനം
+const VOICE_LIMIT = 0.85; // കൂട്ടിയാൽ കൂടുതൽ കർശനം
+let stream, processor, model;
+let owner = JSON.parse(localStorage.getItem('roboOwner') || 'null');
+
+async function init() {
+  stream = await navigator.mediaDevices.getUserMedia({video: true, audio: true});
+  $('v').srcObject = stream;
+  const url = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
+  await faceapi.nets.tinyFaceDetector.loadFromUri(url);
+  await faceapi.nets.faceLandmark68Net.loadFromUri(url);
+  await faceapi.nets.faceRecognitionNet.loadFromUri(url);
+  processor = await AutoProcessor.from_pretrained('Xenova/wavlm-base-plus-sv');
+  model = await AutoModel.from_pretrained('Xenova/wavlm-base-plus-sv', {dtype: 'q8'});
+  $('reg').disabled = !!owner;
+  $('talk').disabled = !owner;
+  log(owner ? 'തയ്യാർ.' : 'ആദ്യം രജിസ്റ്റർ ചെയ്യൂ.');
+}
+
+async function getFace() {
+  const r = await faceapi
+    .detectSingleFace($('v'), new faceapi.TinyFaceDetectorOptions())
+    .withFaceLandmarks().withFaceDescriptor();
+  return r ? Array.from(r.descriptor) : null;
+}
+
+function startRecording() {
+  const rec = new MediaRecorder(new MediaStream(stream.getAudioTracks()));
+  const chunks = [];
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.start();
+  return () => new Promise(done => {
+    rec.onstop = () => done(new Blob(chunks));
+    rec.stop();
+  });
+}
+
+async function voicePrint(blob) {
+  const ctx = new AudioContext({sampleRate: 16000});
+  const audio = await ctx.decodeAudioData(await blob.arrayBuffer());
+  await ctx.close();
+  const {embeddings} = await model(await processor(audio.getChannelData(0)));
+  return Array.from(embeddings.data);
+}
+
+function similarity(a, b) {
+  let d = 0, x = 0, y = 0;
+  a.forEach((v, i) => { d += v * b[i]; x += v * v; y += b[i] * b[i]; });
+  return d / Math.sqrt(x * y);
+}
+
+$('reg').onclick = async () => {
+  $('reg').disabled = true;
+  const face = await getFace();
+  if (!face) { $('reg').disabled = false; return log('മുഖം കണ്ടില്ല. വീണ്ടും ശ്രമിക്കൂ.'); }
+  log('8 സെക്കൻഡ് സാധാരണ പോലെ സംസാരിക്കൂ...');
+  const stop = startRecording();
+  await new Promise(r => setTimeout(r, 8000));
+  log('പരിശോധിക്കുന്നു...');
+  owner = {face, voice: await voicePrint(await stop())};
+  localStorage.setItem('roboOwner', JSON.stringify(owner));
+  $('talk').disabled = false;
+  log('രജിസ്റ്റർ ആയി!');
+};
+
+$('talk').onclick = () => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return log('ഈ ബ്രൗസറിൽ പറ്റില്ല. Chrome ഉപയോഗിക്കൂ.');
+  $('talk').disabled = true;
+  const sr = new SR();
+  sr.lang = 'ml-IN';
+  let text = '';
+  const stop = startRecording();
+  sr.onresult = e => text = e.results[0][0].transcript;
+  sr.onend = async () => {
+    const blob = await stop();
+    try {
+      if (!/റോബോ|robo/i.test(text)) return log('"റോബോ" എന്ന് വിളിച്ച് തുടങ്ങൂ.');
+      log('പരിശോധിക്കുന്നു...');
+      const face = await getFace();
+      if (!face || faceapi.euclideanDistance(face, owner.face) > FACE_LIMIT)
+        return log('❌ മുഖം പൊരുത്തപ്പെടുന്നില്ല.');
+      const score = similarity(await voicePrint(blob), owner.voice);
+      if (score < VOICE_LIMIT)
+        return log('❌ ശബ്ദം പൊരുത്തപ്പെടുന്നില്ല (' + score.toFixed(2) + ')');
+      reply(text);
+    } finally { $('talk').disabled = false; }
+  };
+  sr.start();
+  log('കേൾക്കുന്നു...');
+};
+
+function reply(q) {
+  let a = 'കേട്ടു: ' + q;
+  if (/സമയം|time/i.test(q)) a = 'സമയം ' + new Date().toLocaleTimeString('ml-IN');
+  else if (/തീയതി|date/i.test(q)) a = 'ഇന്ന് ' + new Date().toLocaleDateString('ml-IN');
+  else if (/ഹായ്|ഹലോ|hello/i.test(q)) a = 'ഹലോ! എന്താണ് വേണ്ടത്?';
+  log('✅ ' + a);
+  const s = new SpeechSynthesisUtterance(a);
+  s.lang = 'ml-IN';
+  speechSynthesis.speak(s);
+}
+
+init().catch(e => log('പിശക്: ' + e.message));
+</script>
+</body>
+</html>
